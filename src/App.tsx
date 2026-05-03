@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
-import { Calculator, CalendarDays, Clock, Coins, Palmtree, Wallet, Settings, X, Play, Square, Coffee, Utensils, Percent, Moon } from 'lucide-react';
+import { Calculator, CalendarDays, Clock, Coins, Palmtree, Wallet, Settings, X, Play, Square, Coffee, Utensils, Percent, Moon, Briefcase, Sofa } from 'lucide-react';
 import { getWorkingDaysInMonth } from './utils/calculator';
 import type { MonthInfo } from './utils/calculator';
 import { WAGE_CONFIG } from './config/wageConfig';
@@ -10,15 +10,17 @@ function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+type WorkMode = 'normal' | 'weekend' | 'holiday';
+
 function App() {
   // 持久化状态，初始值从配置中读取
   const [salaryStr, setSalaryStr] = useState<string>(() => localStorage.getItem('wage_salary') || WAGE_CONFIG.base.defaultSalary);
   const [startTimeStr, setStartTimeStr] = useState<string>(() => localStorage.getItem('wage_start_time') || WAGE_CONFIG.base.defaultStartTime);
-  const [holidayOvertimeHoursStr, setHolidayOvertimeHoursStr] = useState<string>(() => localStorage.getItem('wage_holiday_overtime') || WAGE_CONFIG.base.standardWorkHours.toString());
+  const [plannedOtHoursStr, setPlannedOtHoursStr] = useState<string>(() => localStorage.getItem('wage_planned_ot') || WAGE_CONFIG.base.standardWorkHours.toString());
   const [multiplierStr, setMultiplierStr] = useState<string>(() => localStorage.getItem('wage_multiplier') || WAGE_CONFIG.holiday.defaultMultiplier);
+  const [workMode, setWorkMode] = useState<WorkMode>(() => (localStorage.getItem('wage_work_mode') as WorkMode) || 'normal');
   
   const [monthInfo, setMonthInfo] = useState<MonthInfo | null>(null);
-  const [isHolidayMode, setIsHolidayMode] = useState(false);
   const [now, setNow] = useState(new Date());
   
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -27,8 +29,9 @@ function App() {
   // 同步本地存储
   useEffect(() => { localStorage.setItem('wage_salary', salaryStr); }, [salaryStr]);
   useEffect(() => { localStorage.setItem('wage_start_time', startTimeStr); }, [startTimeStr]);
-  useEffect(() => { localStorage.setItem('wage_holiday_overtime', holidayOvertimeHoursStr); }, [holidayOvertimeHoursStr]);
+  useEffect(() => { localStorage.setItem('wage_planned_ot', plannedOtHoursStr); }, [plannedOtHoursStr]);
   useEffect(() => { localStorage.setItem('wage_multiplier', multiplierStr); }, [multiplierStr]);
+  useEffect(() => { localStorage.setItem('wage_work_mode', workMode); }, [workMode]);
 
   useEffect(() => {
     async function fetchInfo() {
@@ -52,15 +55,16 @@ function App() {
   const baseDailyWage = salary / workingDays;
   const baseHourlyWage = baseDailyWage / WAGE_CONFIG.base.standardWorkHours;
 
-  const currentMultiplier = isHolidayMode ? multiplier : 1;
+  const currentMultiplier = workMode === 'holiday' ? multiplier : 1;
   const hourlyWage = baseHourlyWage * currentMultiplier;
   const dailyWage = baseDailyWage * currentMultiplier;
   const secondlyWage = hourlyWage / 3600;
 
-  const holidayOvertimeHours = parseFloat(holidayOvertimeHoursStr) || 0;
-  const estimatedHolidayPay = holidayOvertimeHours * baseHourlyWage * multiplier;
+  const plannedOtHours = parseFloat(plannedOtHoursStr) || 0;
+  const estimatedHolidayPay = plannedOtHours * baseHourlyWage * multiplier;
+  const estimatedWeekendPay = plannedOtHours * WAGE_CONFIG.overtime.hourlyRate + (plannedOtHours >= WAGE_CONFIG.allowance.thresholdHours ? WAGE_CONFIG.allowance.amount : 0);
 
-  // 实时赚钱核心算法 (基于配置文件)
+  // 实时赚钱核心算法 (基于配置文件和出勤模式)
   const earnings = useMemo(() => {
     if (!isStarted) return { total: 0, regular: 0, ot: 0, allowance: 0 };
     const [startHour, startMinute] = startTimeStr.split(':').map(Number);
@@ -79,9 +83,10 @@ function App() {
     const dinnerStart = new Date(now); dinnerStart.setHours(WAGE_CONFIG.breaks[1].start.hour, WAGE_CONFIG.breaks[1].start.minute, 0, 0);
     const otStart = new Date(now); otStart.setHours(WAGE_CONFIG.overtime.startHour, WAGE_CONFIG.overtime.startMinute, 0, 0);
 
-    if (isHolidayMode) {
-      // 节假日：全天系数，扣除所有配置的休息时间
-      const totalSecs = Math.floor((now.getTime() - startTime.getTime()) / 1000);
+    const totalSecs = Math.floor((now.getTime() - startTime.getTime()) / 1000);
+
+    if (workMode === 'holiday') {
+      // 法定节假日：全天系数，扣除所有配置的休息时间
       let totalBreakOverlap = 0;
       WAGE_CONFIG.breaks.forEach(b => {
         totalBreakOverlap += calculateOverlap(startTime, now, b.start.hour, b.start.minute, b.end.hour, b.end.minute);
@@ -89,12 +94,26 @@ function App() {
       const effectiveSecs = Math.max(0, totalSecs - totalBreakOverlap);
       const pay = effectiveSecs * secondlyWage;
       return { total: pay, regular: pay, ot: 0, allowance: 0 };
+      
+    } else if (workMode === 'weekend') {
+      // 周末普通加班：全天固定 15元/时，满2小时给补贴，扣除所有配置的休息时间
+      let totalBreakOverlap = 0;
+      WAGE_CONFIG.breaks.forEach(b => {
+        totalBreakOverlap += calculateOverlap(startTime, now, b.start.hour, b.start.minute, b.end.hour, b.end.minute);
+      });
+      const effectiveSecs = Math.max(0, totalSecs - totalBreakOverlap);
+      const otPay = (effectiveSecs / 3600) * WAGE_CONFIG.overtime.hourlyRate;
+      let allowance = 0;
+      if (WAGE_CONFIG.allowance.enabled && effectiveSecs >= WAGE_CONFIG.allowance.thresholdHours * 3600) {
+        allowance = WAGE_CONFIG.allowance.amount;
+      }
+      return { total: otPay + allowance, regular: 0, ot: otPay, allowance };
+
     } else {
-      // 平日：8小时基础 + 配置的晚间加班
+      // 平日正常模式：8小时基础 + 晚间加班
       const evalEndTime = new Date(Math.min(now.getTime(), dinnerStart.getTime()));
       const totalRegularSecs = Math.max(0, Math.floor((evalEndTime.getTime() - startTime.getTime()) / 1000));
       
-      // 仅扣除 18:00 前的休息时间（通常是午休）
       let regularBreakOverlap = 0;
       WAGE_CONFIG.breaks.forEach(b => {
         if (b.start.hour < WAGE_CONFIG.overtime.startHour) {
@@ -115,7 +134,7 @@ function App() {
       }
       return { total: regularPay + otPay + allowance, regular: regularPay, ot: otPay, allowance };
     }
-  }, [now, secondlyWage, isStarted, startTimeStr, baseHourlyWage, isHolidayMode]);
+  }, [now, secondlyWage, isStarted, startTimeStr, baseHourlyWage, workMode]);
 
   // UI 辅助判断
   const activeBreak = useMemo(() => {
@@ -129,11 +148,19 @@ function App() {
   }, [now, isStarted]);
 
   const isNormalOvertime = useMemo(() => {
-    if (isHolidayMode) return false;
+    if (workMode !== 'normal') return false;
     const current = now.getHours() * 60 + now.getMinutes();
     const start = WAGE_CONFIG.overtime.startHour * 60 + WAGE_CONFIG.overtime.startMinute;
     return current >= start;
-  }, [now, isHolidayMode]);
+  }, [now, workMode]);
+
+  // 大屏渐变背景色映射
+  const bgGradient = useMemo(() => {
+    if (workMode === 'holiday') return "bg-gradient-to-br from-amber-500 to-orange-600";
+    if (workMode === 'weekend') return "bg-gradient-to-br from-teal-500 to-emerald-600";
+    if (isNormalOvertime) return "bg-gradient-to-br from-indigo-800 to-purple-900";
+    return "bg-gradient-to-br from-blue-600 to-indigo-700";
+  }, [workMode, isNormalOvertime]);
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 pb-20 font-sans transition-colors duration-500">
@@ -152,10 +179,16 @@ function App() {
       </header>
 
       <main className="max-w-3xl mx-auto px-4 mt-8 space-y-6">
-        <section className={cn("rounded-3xl p-8 text-white shadow-xl relative overflow-hidden transition-all duration-500", isHolidayMode ? "bg-gradient-to-br from-amber-500 to-orange-600" : (isNormalOvertime ? "bg-gradient-to-br from-indigo-800 to-purple-900" : "bg-gradient-to-br from-blue-600 to-indigo-700"))}>
+        <section className={cn("rounded-3xl p-8 text-white shadow-xl relative overflow-hidden transition-all duration-500", bgGradient)}>
           <div className="absolute top-0 right-0 p-8 opacity-10"><Coins size={120} /></div>
           <div className="flex flex-col sm:flex-row sm:items-center justify-between relative z-10 mb-4 gap-2">
-            <p className="text-white/90 font-medium">{isStarted ? (activeBreak ? `当前${activeBreak.name}中 (计费暂停)` : isHolidayMode ? `节假日 ${multiplier} 倍计费中` : isNormalOvertime ? "平日夜间加班中" : "正在实时计费...") : "等待打卡开始"}</p>
+            <p className="text-white/90 font-medium">
+              {!isStarted ? "等待打卡开始" : 
+                activeBreak ? `当前${activeBreak.name}中 (计费暂停)` : 
+                workMode === 'holiday' ? `法定节假日 ${multiplier} 倍计费中` : 
+                workMode === 'weekend' ? "周末加班计费中 (固定时薪)" :
+                isNormalOvertime ? "平日夜间加班中" : "正在实时计费..."}
+            </p>
             <div className="flex flex-wrap gap-2">
               {activeBreak && isStarted && (
                 <span className="bg-white/20 backdrop-blur-md px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1 animate-bounce">
@@ -168,37 +201,52 @@ function App() {
           <div className="text-5xl sm:text-7xl font-bold tracking-tight mb-8 relative z-10 font-mono drop-shadow-md">¥ {earnings.total.toFixed(4)}</div>
           <div className="grid grid-cols-2 gap-4 text-white/80 relative z-10 text-sm">
             <div className="bg-white/10 rounded-2xl p-4 backdrop-blur-sm border border-white/10">
-              <p className="text-xs mb-1 uppercase tracking-widest opacity-70 text-white">预计日薪 ({WAGE_CONFIG.base.standardWorkHours}h计)</p>
-              <p className="text-xl font-bold text-white">¥ {dailyWage.toFixed(2)}</p>
+              <p className="text-xs mb-1 uppercase tracking-widest opacity-70 text-white">
+                {workMode === 'normal' ? `预计日薪 (${WAGE_CONFIG.base.standardWorkHours}h计)` : '当前模式基础日薪'}
+              </p>
+              <p className="text-xl font-bold text-white">¥ {workMode === 'weekend' ? '0.00' : dailyWage.toFixed(2)}</p>
             </div>
             <div className="bg-white/10 rounded-2xl p-4 backdrop-blur-sm border border-white/10">
               <p className="text-xs mb-1 uppercase tracking-widest opacity-70 text-white">当前时薪</p>
-              <p className="text-xl font-bold text-white">¥ {isNormalOvertime ? WAGE_CONFIG.overtime.hourlyRate.toFixed(2) : hourlyWage.toFixed(2)}</p>
+              <p className="text-xl font-bold text-white">¥ {(workMode === 'weekend' || isNormalOvertime) ? WAGE_CONFIG.overtime.hourlyRate.toFixed(2) : hourlyWage.toFixed(2)}</p>
             </div>
-            {!isHolidayMode && (earnings.ot > 0 || earnings.allowance > 0) && (
+            {(workMode === 'weekend' || (workMode === 'normal' && (earnings.ot > 0 || earnings.allowance > 0))) && (
               <div className="col-span-2 bg-white/10 rounded-2xl p-4 backdrop-blur-sm border border-white/10 flex justify-between items-center mt-2">
-                <div><p className="text-xs mb-1 uppercase tracking-widest text-purple-200">平日加班收益</p><p className="text-xl font-bold text-white">¥ {earnings.ot.toFixed(2)}</p></div>
-                {earnings.allowance > 0 && <div className="text-right font-bold text-green-400 bg-green-400/20 px-3 py-1 rounded-lg">+{WAGE_CONFIG.allowance.amount}元 补贴</div>}
+                <div><p className="text-xs mb-1 uppercase tracking-widest text-emerald-100">加班收益总计</p><p className="text-xl font-bold text-white">¥ {earnings.ot.toFixed(2)}</p></div>
+                {earnings.allowance > 0 && <div className="text-right font-bold text-emerald-900 bg-emerald-400 px-3 py-1 rounded-lg">+{WAGE_CONFIG.allowance.amount}元 {WAGE_CONFIG.allowance.label}</div>}
               </div>
             )}
           </div>
         </section>
 
         <section className="bg-white rounded-2xl p-6 shadow-sm border border-slate-100 space-y-6">
-          <div className="flex items-center justify-between pb-6 border-b border-slate-100">
-            <div>
-              <h2 className="text-base font-semibold flex items-center gap-2 text-slate-800"><Palmtree className={isHolidayMode ? "text-amber-500" : "text-slate-400"} size={20} />开启节假日模式</h2>
-              <p className="text-sm text-slate-500 mt-1">开启后全天按 {multiplier} 倍薪资计算。</p>
+          <div className="pb-6 border-b border-slate-100">
+            <h2 className="text-base font-semibold flex items-center gap-2 text-slate-800 mb-4"><Briefcase className="text-blue-500" size={20} />选择今日出勤模式</h2>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <button onClick={() => setWorkMode('normal')} className={cn("px-4 py-3 rounded-xl border text-sm font-bold transition-all flex items-center justify-center gap-2", workMode === 'normal' ? "bg-blue-50 border-blue-500 text-blue-700 shadow-sm" : "bg-white border-slate-200 text-slate-500 hover:bg-slate-50")}>
+                <Clock size={16}/> 日常工作日
+              </button>
+              <button onClick={() => setWorkMode('weekend')} className={cn("px-4 py-3 rounded-xl border text-sm font-bold transition-all flex items-center justify-center gap-2", workMode === 'weekend' ? "bg-teal-50 border-teal-500 text-teal-700 shadow-sm" : "bg-white border-slate-200 text-slate-500 hover:bg-slate-50")}>
+                <Sofa size={16}/> 周末普通加班
+              </button>
+              <button onClick={() => setWorkMode('holiday')} className={cn("px-4 py-3 rounded-xl border text-sm font-bold transition-all flex items-center justify-center gap-2", workMode === 'holiday' ? "bg-amber-50 border-amber-500 text-amber-700 shadow-sm" : "bg-white border-slate-200 text-slate-500 hover:bg-slate-50")}>
+                <Palmtree size={16}/> 法定节假日
+              </button>
             </div>
-            <label className="relative inline-flex items-center cursor-pointer"><input type="checkbox" className="sr-only peer" checked={isHolidayMode} onChange={(e) => setIsHolidayMode(e.target.checked)}/><div className="w-14 h-7 bg-slate-200 rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-6 after:w-6 after:transition-all peer-checked:bg-amber-500"></div></label>
+            <p className="text-xs text-slate-500 mt-4 bg-slate-50 p-3 rounded-lg leading-relaxed">
+              {workMode === 'normal' && "按月薪折算时薪，前 8 小时算基础工资，晚间 18:30 后自动切换为固定时薪加班。"}
+              {workMode === 'weekend' && `全天按 ${WAGE_CONFIG.overtime.hourlyRate}元/小时 计算加班费，满 ${WAGE_CONFIG.allowance.thresholdHours} 小时自动发放 ${WAGE_CONFIG.allowance.amount}元补贴。`}
+              {workMode === 'holiday' && `全天无差别按基础时薪的 ${multiplier} 倍计算高额加班费。`}
+            </p>
           </div>
+          
           {!isStarted ? (
             <div className="flex flex-col sm:flex-row items-end gap-4">
-              <div className="flex-1 w-full"><label className="block text-sm font-medium text-slate-700 mb-2">设定上班打卡时间</label><div className="relative"><span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"><Clock size={18} /></span><input type="time" value={startTimeStr} onChange={(e) => setStartTimeStr(e.target.value)} className="w-full pl-10 pr-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 text-lg font-medium"/></div></div>
-              <button onClick={() => setIsStarted(true)} className={cn("w-full sm:w-auto px-8 py-3.5 text-white rounded-xl flex items-center justify-center gap-2 font-bold active:scale-95 shadow-md", isHolidayMode ? "bg-amber-500 hover:bg-amber-600 shadow-amber-500/20" : "bg-blue-600 hover:bg-blue-700 shadow-blue-600/20")}><Play size={20} /> 开始赚钱</button>
+              <div className="flex-1 w-full"><label className="block text-sm font-medium text-slate-700 mb-2">设定今日打卡时间</label><div className="relative"><span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"><Clock size={18} /></span><input type="time" value={startTimeStr} onChange={(e) => setStartTimeStr(e.target.value)} className="w-full pl-10 pr-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all text-lg font-medium"/></div></div>
+              <button onClick={() => setIsStarted(true)} className={cn("w-full sm:w-auto px-8 py-3.5 text-white rounded-xl flex items-center justify-center gap-2 font-bold active:scale-95 shadow-md transition-colors", workMode === 'holiday' ? "bg-amber-500 hover:bg-amber-600 shadow-amber-500/20" : workMode === 'weekend' ? "bg-teal-500 hover:bg-teal-600 shadow-teal-500/20" : "bg-blue-600 hover:bg-blue-700 shadow-blue-600/20")}><Play size={20} /> 开始赚钱</button>
             </div>
           ) : (
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-4 p-4 bg-slate-50 rounded-xl border border-slate-100"><div className="flex items-center gap-4 text-slate-600"><div className={cn("p-3 rounded-2xl shadow-inner", isHolidayMode ? "bg-amber-100 text-amber-600" : "bg-blue-100 text-blue-600")}><Clock size={24} /></div><div><div className="text-xs text-slate-400 font-bold uppercase mb-0.5">今日打卡时刻</div><div className="text-slate-900 font-mono font-bold text-2xl">{startTimeStr}</div></div></div><button onClick={() => setIsStarted(false)} className="w-full sm:w-auto px-6 py-3 bg-white border border-slate-200 text-slate-400 rounded-xl flex items-center justify-center gap-2 font-bold hover:bg-red-50 hover:text-red-500 hover:border-red-200 transition-all"><Square size={18} /> 结束计费</button></div>
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-4 p-4 bg-slate-50 rounded-xl border border-slate-100"><div className="flex items-center gap-4 text-slate-600"><div className={cn("p-3 rounded-2xl shadow-inner", workMode === 'holiday' ? "bg-amber-100 text-amber-600" : workMode === 'weekend' ? "bg-teal-100 text-teal-600" : "bg-blue-100 text-blue-600")}><Clock size={24} /></div><div><div className="text-xs text-slate-400 font-bold uppercase mb-0.5">今日打卡时刻</div><div className="text-slate-900 font-mono font-bold text-2xl">{startTimeStr}</div></div></div><button onClick={() => setIsStarted(false)} className="w-full sm:w-auto px-6 py-3 bg-white border border-slate-200 text-slate-400 rounded-xl flex items-center justify-center gap-2 font-bold hover:bg-red-50 hover:text-red-500 hover:border-red-200 transition-all"><Square size={18} /> 结束计费</button></div>
           )}
         </section>
 
@@ -224,16 +272,25 @@ function App() {
             <button onClick={() => setIsSettingsOpen(false)} className="absolute top-6 right-6 text-slate-400 hover:text-slate-700 p-1"><X size={24} /></button>
             <h2 className="text-2xl font-bold mb-8 flex items-center gap-2"><Wallet className="text-blue-500" size={28} />配置您的信息</h2>
             <div className="space-y-6">
-              <div><label className="block text-sm font-bold text-slate-700 mb-2">您的月薪 (元)</label><div className="relative"><span className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400 font-bold text-lg">¥</span><input type="number" value={salaryStr} onChange={(e) => setSalaryStr(e.target.value)} className="w-full pl-10 pr-4 py-4 bg-slate-50 border border-slate-200 rounded-2xl focus:ring-2 focus:ring-blue-500 font-mono text-xl font-bold" placeholder="10000"/></div></div>
+              <div><label className="block text-sm font-bold text-slate-700 mb-2">您的月薪 (元)</label><div className="relative"><span className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400 font-bold text-lg">¥</span><input type="number" value={salaryStr} onChange={(e) => setSalaryStr(e.target.value)} className="w-full pl-10 pr-4 py-4 bg-slate-50 border border-slate-200 rounded-2xl focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all font-mono text-xl font-bold" placeholder="10000"/></div></div>
               <div className="grid grid-cols-2 gap-4">
                 <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100"><p className="text-xs font-bold text-slate-500 mb-1">当月计薪天数</p><p className="text-2xl font-black text-slate-800 font-mono">{monthInfo ? `${monthInfo.workingDays}` : '--'}</p></div>
-                <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100"><p className="text-xs font-bold text-slate-500 mb-1">加班倍数设置</p><div className="flex items-center gap-1"><Percent size={14} className="text-blue-500" /><input type="number" step="0.1" value={multiplierStr} onChange={(e) => setMultiplierStr(e.target.value)} className="w-full bg-transparent font-black text-slate-800 font-mono text-xl focus:outline-none"/></div></div>
+                <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100"><p className="text-xs font-bold text-slate-500 mb-1">法定假倍数</p><div className="flex items-center gap-1"><Percent size={14} className="text-blue-500" /><input type="number" step="0.1" value={multiplierStr} onChange={(e) => setMultiplierStr(e.target.value)} className="w-full bg-transparent font-black text-slate-800 font-mono text-xl focus:outline-none"/></div></div>
               </div>
-              <div className="bg-amber-50 border border-amber-100 rounded-2xl p-5 space-y-4">
-                <div className="flex items-center gap-2 text-amber-600 mb-2"><Palmtree size={20} /><h3 className="font-bold text-sm">节假日加班预估</h3></div>
+              <div className="bg-slate-50 border border-slate-100 rounded-2xl p-5 space-y-4">
+                <div className="flex items-center gap-2 text-slate-600 mb-2"><Briefcase size={20} /><h3 className="font-bold text-sm">全天加班收益预估</h3></div>
                 <div className="flex justify-between items-end gap-4">
-                   <div className="flex-1"><label className="block text-[10px] font-bold text-amber-800 mb-1 uppercase tracking-tighter">计划加班时长 (h)</label><input type="number" value={holidayOvertimeHoursStr} onChange={(e) => setHolidayOvertimeHoursStr(e.target.value)} className="w-full p-2 bg-white border border-amber-200 rounded-lg font-mono font-bold text-amber-900 text-sm"/></div>
-                   <div className="text-right flex-1 leading-none"><p className="text-[10px] font-bold text-amber-800 mb-2 uppercase tracking-tighter">预计加班费</p><p className="text-xl font-black text-amber-600 font-mono leading-none">¥ {estimatedHolidayPay.toFixed(2)}</p></div>
+                   <div className="flex-1"><label className="block text-[10px] font-bold text-slate-500 mb-1 uppercase tracking-tighter">计划加班时长 (h)</label><input type="number" value={plannedOtHoursStr} onChange={(e) => setPlannedOtHoursStr(e.target.value)} className="w-full p-2 bg-white border border-slate-200 rounded-lg font-mono font-bold text-slate-900 text-sm"/></div>
+                   <div className="text-right flex-1 leading-none space-y-3">
+                     <div>
+                       <p className="text-[10px] font-bold text-teal-600 uppercase tracking-tighter">周末普通预估</p>
+                       <p className="text-lg font-black text-teal-600 font-mono leading-none mt-1">¥ {estimatedWeekendPay.toFixed(2)}</p>
+                     </div>
+                     <div>
+                       <p className="text-[10px] font-bold text-amber-600 uppercase tracking-tighter">法定节假日预估</p>
+                       <p className="text-lg font-black text-amber-600 font-mono leading-none mt-1">¥ {estimatedHolidayPay.toFixed(2)}</p>
+                     </div>
+                   </div>
                 </div>
               </div>
               <button onClick={() => setIsSettingsOpen(false)} className="w-full py-4 bg-blue-600 text-white rounded-2xl font-bold hover:bg-blue-700 shadow-lg shadow-blue-600/20 transition-all active:scale-95">保存设置</button>
